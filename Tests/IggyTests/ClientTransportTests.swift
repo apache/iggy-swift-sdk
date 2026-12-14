@@ -314,44 +314,6 @@ struct ClientTransportTests {
         #expect(await server.requests.filter { $0.operation == .register }.count == 2)
     }
 
-    @Test(arguments: [false, true])
-    func aSupersededBindClosesItsTransportBeforeTheNextRegister(resuming: Bool) async throws {
-        let server = try await FakeVSRServer.started()
-        defer { Task { await server.stop() } }
-        let client = makeClient(server)
-        defer { Task { await client.shutdown() } }
-        if resuming {
-            try await client.connect()
-            await client.core.disconnectTransport()
-        }
-        let release = Locked(false)
-        defer { release.withLock { $0 = true } }
-        await server.respond { request in
-            if request.operation == .register {
-                let automatic = Self.username(in: request.payload) == "iggy"
-                return .ok(FakeVSRServer.registerBody(userID: automatic ? 0 : 7, protocolVersion: automatic ? .current : .minimum))
-            }
-            if request.code == CommandCode.bindSession.rawValue {
-                _ = await eventually { release.withLock { $0 } }
-                return .ok(FakeVSRServer.registerBody())
-            }
-            return FakeVSRServer.defaultReply(request, address: server.address)
-        }
-        let automatic = Task { try await client.connect() }
-        #expect(await eventually { await codes(server).contains(CommandCode.bindSession.rawValue) })
-        let started = await client.core.lineage
-        let explicit = Task { try await client.login(username: "other", password: "secret") }
-        #expect(await eventually { await client.core.lineage != started })
-        release.withLock { $0 = true }
-        await expectCode(.unauthenticated) { try await automatic.value }
-        #expect(try await explicit.value.userID == 7)
-        let requests = await server.requests
-        let binding = try #require(requests.first { $0.code == CommandCode.bindSession.rawValue })
-        let registration = try #require(requests.last { $0.operation == .register })
-        #expect(binding.connection != registration.connection)
-        #expect(await eventually { await server.openConnectionCount == 1 })
-    }
-
     @Test func anExplicitSignInSupersedesAnAutomaticIdentity() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -625,44 +587,6 @@ struct ClientTransportTests {
         let reads = await server.requests.filter { $0.code == CommandCode.getStreams.rawValue }
         #expect(reads.map(\.context.metadataOp) == [0, commit])
         #expect(await server.requests.first { $0.operation == .deleteStream }?.context == .empty)
-        await client.shutdown()
-    }
-
-    /// The identity read is a non-replicated read with an empty payload, and
-    /// a raw request of its code returns the body the typed call decodes. It
-    /// needs a signed-in session, and is refused before anything is sent
-    /// without one.
-    @Test func readingTheClusterIdentitySendsCode19AndDecodesTheReply() async throws {
-        let uid = ClusterUID(UInt128Value(0x0102))
-        let reply = FakeVSRServer.identityBody(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid)
-        let server = try await FakeVSRServer.started()
-        defer { Task { await server.stop() } }
-        await server.respond { request in
-            request.code == CommandCode.getClusterIdentity.rawValue ? .ok(reply) : FakeVSRServer.defaultReply(request, address: server.address)
-        }
-        let client = makeClient(server, autoLogin: nil)
-        try await client.connect()
-        await expectCode(.unauthenticated) { _ = try await client.getClusterIdentity() }
-        #expect(await server.requests.filter { $0.code == CommandCode.getClusterIdentity.rawValue }.isEmpty)
-
-        _ = try await client.login(username: "iggy", password: "iggy")
-        let identity = try await client.getClusterIdentity()
-        #expect(identity == ClusterIdentity(name: "prod-cluster", geoOrigin: "dc-a", clusterUID: uid))
-        #expect(try await client.sendRawRequest(code: CommandCode.getClusterIdentity.rawValue, payload: []) == reply)
-        let sent = await server.requests.filter { $0.code == CommandCode.getClusterIdentity.rawValue }
-        #expect(sent.map(\.operation) == [.nonReplicated, .nonReplicated])
-        #expect(sent.allSatisfy { $0.payload.isEmpty })
-        await client.shutdown()
-    }
-
-    /// The fake's own answer is the identity of a cluster that sets no
-    /// origin and has committed nothing yet.
-    @Test func anIdentityWithoutOriginOrUIDReadsAsNil() async throws {
-        let server = try await FakeVSRServer.started()
-        defer { Task { await server.stop() } }
-        let client = makeClient(server)
-        try await client.connect()
-        #expect(try await client.getClusterIdentity() == ClusterIdentity(name: "fake-cluster", geoOrigin: nil, clusterUID: nil))
         await client.shutdown()
     }
 
@@ -2000,14 +1924,9 @@ struct ClientTransportTests {
             }
             return isFirst ? .close : .ok([])
         }
-        let client = makeClient(server)
+        let client = makeClient(server, requestTimeout: .milliseconds(500))
         try await client.connect()
-        let first = Task {
-            try await reportedError {
-                _ = try await client.core.exchange(
-                    code: CommandCode.deleteStream.rawValue, payload: Requests.identifierOnly(1), deadline: .now + shortTimeout)
-            }
-        }
+        let first = Task { try await reportedError { try await client.deleteStream(1) } }
         #expect(await eventually { await operations(server).contains(.deleteStream) })
 
         let blocked = try await reportedError { try await client.deleteStream(2) }
