@@ -22,13 +22,21 @@ on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
 
 permissions:
   contents: write
 
 concurrency:
   group: sdk-mirror
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   mirror:
@@ -41,8 +49,37 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Mirror SDK commits and release tags
+      # A successful run with the same refs can skip fetching Iggy's history.
+      - name: Read scheduled sync refs
+        if: github.event_name == 'schedule'
+        id: refs
         shell: bash
+        run: |
+          refs=(refs/heads/master)
+          if [[ "$GITHUB_REPOSITORY" == apache/iggy-php-sdk ]]; then
+            refs+=('refs/tags/php-sdk-*')
+          fi
+          {
+            git rev-parse HEAD
+            git for-each-ref --format='%(objectname) %(refname)' refs/tags
+            git ls-remote https://github.com/apache/iggy.git "${refs[@]}"
+          } > "$RUNNER_TEMP/iggy-refs"
+          echo "key=$(git hash-object "$RUNNER_TEMP/iggy-refs")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6.1.0
+        if: github.event_name == 'schedule'
+        id: synced
+        with:
+          path: ${{ runner.temp }}/iggy-refs
+          key: sdk-mirror-${{ steps.refs.outputs.key }}
+          lookup-only: true
+
+      - name: Mirror SDK commits and release tags
+        if: steps.synced.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          APPROVED_COMMIT: ${{ inputs.commit }}
+          APPROVED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit
@@ -55,24 +92,27 @@ jobs:
           git remote add iggy https://github.com/apache/iggy.git
           git config remote.iggy.promisor true
           git config remote.iggy.partialclonefilter blob:none
-          git fetch --no-tags --filter=blob:none iggy \
-            refs/heads/master:refs/remotes/iggy/master \
-            "refs/tags/$sdk-sdk-*:refs/iggy/tags/*"
+          sources=(refs/heads/master:refs/remotes/iggy/master)
+          if [[ "$sdk" == php ]]; then
+            sources+=('refs/tags/php-sdk-*:refs/iggy/tags/*')
+          fi
+          git fetch --no-tags --filter=blob:none iggy "${sources[@]}"
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           main=$(git rev-parse HEAD)
-          previous=$(git log -1 --format='%(trailers:key=Iggy-Commit,valueonly)')
+          # Workflow and metadata commits may follow the last SDK snapshot.
+          previous=$(git log -1 --grep='^Iggy-Commit: ' --format='%(trailers:key=Iggy-Commit,valueonly)')
           if ! [[ "$previous" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$previous" iggy/master; then
             echo "::error::Missing or divergent Iggy-Commit on main"
             exit 1
           fi
 
-          # Keep the mirror's Apache metadata and workflow across SDK updates.
+          # Keep the mirror's Apache metadata and workflows across SDK updates.
           snapshot() {
             local source=$1 parent=$2 tree
             git read-tree "$source:foreign/$sdk"
-            git restore --staged --source=HEAD .asf.yaml .github/workflows/mirror.yml
+            git restore --staged --source=HEAD .asf.yaml .github/workflows
             if [[ "$sdk" == php ]]; then
               git show :Cargo.toml | sed -E \
                 "s|path = \"\.\./\.\./core/[a-z_]+\"|git = \"https://github.com/apache/iggy.git\", rev = \"$source\"|g" > Cargo.toml
@@ -87,44 +127,71 @@ jobs:
               -m "Iggy-Commit: $source"
           }
 
-          changes=$(git rev-list --first-parent --reverse "$previous..iggy/master" -- "foreign/$sdk")
-          for source in $changes; do
-            main=$(snapshot "$source" "$main")
-          done
+          swift_version() {
+            git show "$1:foreign/swift/Sources/Iggy/Iggy.swift" | sed -n 's/.*sdkVersion = "\(.*\)"/\1/p'
+          }
 
-          refs=("$main:refs/heads/main")
-          versions=$(git for-each-ref --format='%(refname:strip=3)' refs/iggy/tags/)
-          for version in $versions; do
-            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              [[ "$sdk" == swift && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]] || continue
-            fi
-            source=$(git rev-parse "refs/iggy/tags/$version^{commit}")
-            tag="refs/tags/v$version"
+          release() {
+            local source=$1 version=$2 tag="refs/tags/v$2" declared target
+            git merge-base --is-ancestor "$source" iggy/master
             if git show-ref --verify --quiet "$tag"; then
               if [[ $(git log -1 --format='%(trailers:key=Iggy-Commit,valueonly)' "$tag") != "$source" ]]; then
                 echo "::error::Refusing to move $tag"
                 exit 1
               fi
-              continue
+              return
             fi
 
-            git merge-base --is-ancestor "$source" iggy/master
             if [[ "$sdk" == php ]]; then
               declared=$(git show "$source:foreign/php/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p')
             else
-              declared=$(git show "$source:foreign/swift/Sources/Iggy/Iggy.swift" | sed -n 's/.*sdkVersion = "\(.*\)"/\1/p')
+              declared=$(swift_version "$source")
             fi
             if [[ "$declared" != "$version" ]]; then
-              echo "::error::$sdk-sdk-$version points to version $declared"
+              echo "::error::$source declares $declared, expected $version"
               exit 1
             fi
 
             # A vote can cover a later core change, or finish after main advanced.
-            release=$(git log -1 --format=%H --grep="^Iggy-Commit: $source$" "$main")
-            if [[ -z "$release" ]]; then
-              release=$(snapshot "$source" "$main")
+            target=$(git log -1 --format=%H --grep="^Iggy-Commit: $source$" "$main")
+            if [[ -z "$target" ]]; then
+              target=$(snapshot "$source" "$main")
             fi
-            refs+=("$release:$tag")
+            refs+=("$target:$tag")
+          }
+
+          number='(0|[1-9][0-9]*)'
+          stable="$number\.$number\.$number"
+          refs=()
+          if [[ -n "${APPROVED_COMMIT:-}" || -n "${APPROVED_VERSION:-}" ]]; then
+            [[ "$sdk" == swift && "$APPROVED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+            [[ $(git cat-file -t "$APPROVED_COMMIT") == commit && "$APPROVED_VERSION" =~ ^${stable}$ ]]
+            release "$APPROVED_COMMIT" "$APPROVED_VERSION"
+            if ((${#refs[@]})); then
+              git push origin "${refs[@]}"
+            fi
+            exit 0
+          fi
+
+          changes=$(git rev-list --first-parent --reverse "$previous..iggy/master" -- "foreign/$sdk")
+          for source in $changes; do
+            main=$(snapshot "$source" "$main")
+            if [[ "$sdk" == swift ]]; then
+              version=$(swift_version "$source")
+              # Only the first snapshot for each new edge version gets the tag.
+              if [[ "$version" =~ ^${stable}-edge\.${number}$ ]] &&
+                 ! git show-ref --verify --quiet "refs/tags/v$version"; then
+                git tag "v$version" "$main"
+                refs+=("refs/tags/v$version")
+              fi
+            fi
           done
 
-          git push --atomic origin "${refs[@]}"
+          versions=$(git for-each-ref --format='%(refname:strip=3)' refs/iggy/tags/)
+          for version in $versions; do
+            [[ "$version" =~ ^${stable}$ ]] || continue
+            source=$(git rev-parse "refs/iggy/tags/$version^{commit}")
+            release "$source" "$version"
+          done
+
+          git push --atomic origin "$main:refs/heads/main" "${refs[@]}"
