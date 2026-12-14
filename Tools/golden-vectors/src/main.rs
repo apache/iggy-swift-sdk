@@ -79,8 +79,8 @@ use iggy_binary_protocol::responses::consumer_groups::{
 use iggy_binary_protocol::responses::consumer_offsets::ConsumerOffsetResponse;
 use iggy_binary_protocol::responses::messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
-    PartitionEpochRouteResponse, PartitionRouteResponse, PollMessagesResponseHeader,
-    SendMessagesConfirmationResponse, SendMessagesResponse,
+    PartitionRouteResponse, PollMessagesResponseHeader, SendMessagesConfirmationResponse,
+    SendMessagesResponse,
 };
 use iggy_binary_protocol::responses::personal_access_tokens::{
     GetPersonalAccessTokensResponse, PersonalAccessTokenResponse, RawPersonalAccessTokenResponse,
@@ -88,7 +88,7 @@ use iggy_binary_protocol::responses::personal_access_tokens::{
 use iggy_binary_protocol::responses::streams::{GetStreamResponse, StreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::system::get_stats::{CacheMetricEntry, StatsResponse};
 use iggy_binary_protocol::responses::system::{
-    ClusterIdentityResponse, ClusterMetadataResponse, ClusterNodeResponse, DescribeOptionsResponse,
+    ClusterMetadataResponse, ClusterNodeResponse, DescribeOptionsResponse,
     GetMetadataChangesResponse, OptionDescriptor, WireMetadataChangeRecord,
 };
 use iggy_binary_protocol::responses::topics::{GetTopicResponse, PartitionResponse};
@@ -103,8 +103,8 @@ use iggy_common::{
     CompressionAlgorithm, DeferredPollOptions, Durability, GeoMode, GeoTopicDurations,
     IggyByteSize, IggyDuration, IggyError, IggyExpiry, MaxTopicSize, NO_ASSIGNED_PARTITION,
     OptionKey, OptionsPatch, RESYNC_REQUIRED_PARTITION_SENTINEL, StreamCreateOptions,
-    StreamEncryptionKey, StreamUpdateOptions, TopicCreateOptions, TopicReadCache, TopicType,
-    TopicUpdateOptions, UserStatus, UserUpdateOptions, stream_key_fingerprint,
+    StreamEncryptionKey, StreamUpdateOptions, TopicCreateOptions, TopicType, TopicUpdateOptions,
+    UserStatus, UserUpdateOptions, stream_key_fingerprint,
 };
 use secrecy::SecretString;
 use serde::Serialize;
@@ -215,7 +215,7 @@ fn update_resource(target: ResourceTarget, patch: OptionsPatch) -> UpdateResourc
 
 fn version_info() -> ClientVersionInfo {
     ClientVersionInfo {
-        protocol_version: IGGY_PROTOCOL_VERSION_MIN,
+        protocol_version: IGGY_PROTOCOL_VERSION,
         sdk_name: name("swift-sdk"),
         sdk_version: name(swift_sdk_version()),
     }
@@ -1072,11 +1072,6 @@ fn main() {
     );
     add(
         &mut vectors,
-        "request.get_cluster_identity",
-        &GetClusterIdentityRequest,
-    );
-    add(
-        &mut vectors,
         "request.get_snapshot",
         &GetSnapshotRequest {
             compression: 2,
@@ -1741,30 +1736,6 @@ fn main() {
             ],
         },
     );
-    add(
-        &mut vectors,
-        "response.cluster_identity",
-        &ClusterIdentityResponse {
-            name: "prod-cluster".to_owned(),
-            geo_origin: "dc-a".to_owned(),
-            cluster_uid: Some(u128::MAX - 2),
-            // A recovered cluster names the clusters it took over. The SDK
-            // has no use for them and must read past them.
-            predecessors: vec![u128::MAX - 7],
-        },
-    );
-    // A cluster that sets no origin, read before its first metadata
-    // operation committed: the uid bytes stay on the wire as zeros.
-    add(
-        &mut vectors,
-        "response.cluster_identity.unset",
-        &ClusterIdentityResponse {
-            name: "prod-cluster".to_owned(),
-            geo_origin: String::new(),
-            cluster_uid: None,
-            predecessors: Vec::new(),
-        },
-    );
     let stream_created = WireMetadataChange::StreamCreated(WireStreamBody {
         key: WireStreamKey {
             stream_id: 3,
@@ -1930,37 +1901,8 @@ fn main() {
         },
     );
 
-    add(
-        &mut vectors,
-        "response.partition_epoch_route",
-        &PartitionEpochRouteResponse {
-            incarnation: 7,
-            configuration_epoch: u64::MAX,
-            metadata_op: 10,
-            view: 0,
-            partitions_count: 4,
-            primary_replica: 2,
-        },
-    );
-    add(
-        &mut vectors,
-        "request.bind_session_by_epoch",
-        &BindSessionRequest {
-            version_info: ClientVersionInfo {
-                protocol_version: IGGY_PROTOCOL_VERSION | iggy_binary_protocol::ROUTES_BY_EPOCH,
-                ..version_info()
-            },
-            identity: SessionIdentity {
-                client_id: 1,
-                session: 100,
-                metadata_watermark: 120,
-            },
-            bind_secret: BindSecret::new(Box::new([0x5a; 32])),
-        },
-    );
-
-    // Domain option blocks. The zero duration of a geo topic and the zero
-    // readahead are values, sent rather than dropped as a default.
+    // Domain option blocks. The zero duration is a value of a geo topic, sent
+    // rather than dropped as a default.
     let geo_durations = GeoTopicDurations {
         fresh_upload_interval: Some(IggyDuration::from(50_000u64)),
         consumer_offset_upload_interval: Some(IggyDuration::from(0u64)),
@@ -1968,10 +1910,6 @@ fn main() {
         tombstone_grace: Some(IggyDuration::new_from_secs(3_600)),
         positions_resume_timeout: Some(IggyDuration::new_from_secs(30)),
         long_term_rewrite_max_interval: Some(IggyDuration::new_from_secs(20)),
-    };
-    let read_cache = TopicReadCache {
-        size: Some(IggyByteSize::from(16_777_216)),
-        read_ahead: Some(IggyByteSize::from(0)),
     };
     let create_options = TopicCreateOptions {
         partitions_count: Some(3),
@@ -1999,7 +1937,6 @@ fn main() {
         topic_type: Some(TopicType::Geo),
         geo_mode: Some(GeoMode::GeoTiered),
         geo_durations,
-        read_cache,
         raw: BTreeMap::new(),
     };
     add(
@@ -2016,7 +1953,6 @@ fn main() {
         ))),
         local_retention_size: Some(MaxTopicSize::Custom(IggyByteSize::from(536_870_912))),
         geo_durations,
-        read_cache,
         ..Default::default()
     };
     add(
@@ -2035,49 +1971,11 @@ fn main() {
         "options.topic_create.raw",
         &raw_options.to_wire().expect("encodes"),
     );
-    let geo_link_options = TopicCreateOptions {
-        tiered_storage: Some(true),
-        topic_type: Some(TopicType::Geo),
-        geo_mode: Some(GeoMode::GeoLink),
-        ..Default::default()
-    };
-    add(
-        &mut vectors,
-        "options.topic_create.geo_link",
-        &geo_link_options.to_wire().expect("encodes"),
-    );
 
     vectors.insert(
         "stream_key.fingerprint".to_owned(),
         stream_key_fingerprint(&sample_key()).expect("32-byte key"),
     );
-
-    let scaling: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../core/common/fixtures/cluster_scaling.json"
-    ))
-    .expect("cluster scaling fixture");
-    for (section, values) in [
-        ("members", &scaling["members"]),
-        ("selectors", &scaling["operations"]["selectors"]),
-        ("operations", &scaling["operations"]),
-        ("mutations", &scaling["mutations"]),
-    ] {
-        for (key, value) in values.as_object().expect("scaling vectors") {
-            if let Some(label) = key.strip_suffix("_hex") {
-                vectors.insert(
-                    format!("cluster.{section}.{label}"),
-                    value.as_str().expect("hex body").to_owned(),
-                );
-            }
-        }
-    }
-    for case in scaling["join_grant"]["cases"].as_array().expect("grants") {
-        let id = case["cluster_id_hex"].as_str().expect("cluster id");
-        vectors.insert(
-            format!("cluster.verifier.{id}"),
-            case["verifier_hex"].as_str().expect("verifier").to_owned(),
-        );
-    }
 
     let golden = Golden {
         protocol_version: IGGY_PROTOCOL_VERSION,
