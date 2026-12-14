@@ -19,7 +19,8 @@ import Foundation
 import NIOCore
 
 extension ClientConfiguration {
-    /// Creates a configuration from a TCP connection string:
+    /// Creates a configuration from a connection string, the format every
+    /// Iggy SDK accepts:
     ///
     /// ```text
     /// iggy://user:password@host:port?tls=true&tls_domain=localhost
@@ -31,16 +32,13 @@ extension ClientConfiguration {
     /// `unlimited`), `reconnection_interval`, `reestablish_after`,
     /// `heartbeat_interval` (durations such as `5s`, `500ms` or `1h 30m`),
     /// `nodelay`, `max_pending_operations` and `max_pending_operation_bytes`.
-    /// An unknown option fails the parse. Swift does not yet accept the Rust
-    /// TCP options `reconnection_max_retries` and `tls_validate_certificate`.
-    /// Swift reports an invalid retry count as `invalidNumberValue`, while Rust
-    /// reports `InvalidConnectionString`. Cross-SDK compatibility is tracked in
-    /// [#4883](https://github.com/apache/iggy/issues/4883).
-    ///
-    /// Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
+    /// An unknown option fails the parse, so one string is valid in every
+    /// SDK or in none.
     ///
     /// Some options read differently than in Rust:
     ///
+    /// - `tls` and `nodelay` take `true` or `false`, and any other value
+    ///   fails, where Rust reads it as false.
     /// - Without `nodelay` the client keeps its own default, Nagle off.
     /// - `reconnection_interval` is the full pause between rounds over the
     ///   endpoints. Rust takes it as the base of a jittered backoff capped at
@@ -52,8 +50,8 @@ extension ClientConfiguration {
     ///   request timeout (30 seconds by default), and fails when the wait, or
     ///   the `reconnection_interval` pause, outlasts it. An explicit
     ///   `connect()` waits it out.
-    /// - `max_pending_operations` and `max_pending_operation_bytes` set
-    ///   ``pendingOperations``. A limit above `Int.max` counts as `Int.max`.
+    /// - The pending operation limits are checked and then ignored, because
+    ///   the client keeps no operations to replay after a session reset.
     public init(connectionString: String) throws {
         self = try ConnectionString.parse(connectionString)
     }
@@ -173,11 +171,6 @@ enum ConnectionString {
                 guard value.allSatisfy({ $0.isASCII && $0.isNumber }), let limit = UInt64(value), limit > 0 else {
                     throw IggyError(.invalidConnectionString, context: "\(pair[0]) must be a positive integer")
                 }
-                if pair[0] == "max_pending_operations" {
-                    configuration.pendingOperations.maxOperations = Int(clamping: limit)
-                } else {
-                    configuration.pendingOperations.maxBytes = Int(clamping: limit)
-                }
             case "tls": tlsEnabled = try flag(value, option: pair[0])
             case "tls_domain": tls.domain = value
             case "tls_ca_file": tls.caFile = value
@@ -206,7 +199,8 @@ enum ConnectionString {
         }
     }
 
-    /// Accepts only the literal values `true` and `false`.
+    /// Rust reads any value but `true` as false, so `tls=1` would sign in
+    /// over plaintext. The Go, Node, Java and C# parsers refuse it instead.
     private static func flag(_ value: String, option: Substring) throws -> Bool {
         switch value {
         case "true": return true
